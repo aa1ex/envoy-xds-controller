@@ -18,17 +18,23 @@ const (
 )
 
 // Registry keeps the connected xDS streams and what each of them has
-// acknowledged or rejected.
+// acknowledged or rejected, and carries the rejections an Envoy still holds into
+// its next stream (see ledger).
 //
 // Every stream has a lock of its own. A client decides how much work its
 // stream takes, by leaving responses unanswered and by the length of its
 // lists, and with one lock for all it would decide that for every other
 // stream too: the xDS port takes any client. The registry lock guards the map
-// only and is never taken while a stream is locked.
+// only and is never taken while a stream is locked. The ledger lock is taken
+// while a stream is locked, never the other way round.
 type Registry struct {
 	mu   sync.RWMutex
 	data map[Key]*stream
 	now  func() time.Time
+
+	ledgerMu sync.Mutex
+	ledgers  map[ledgerKey]*ledger
+	served   ServedVersions
 }
 
 type stream struct {
@@ -42,6 +48,17 @@ type stream struct {
 	// pending holds responses without a verdict, by nonce. Nonces are unique
 	// within a stream across types.
 	pending map[string]sentResponse
+	// ledger names the Envoy a Delta stream belongs to once it reported its node.
+	ledger ledgerKey
+	joined bool
+	// joinTried is set once the stream has had its one chance to join.
+	joinTried bool
+	// hidden holds, by type URL and resource name, when the carried rejections
+	// the stream hid when it settled their type were made.
+	hidden map[string]map[string]time.Time
+	// shadowed holds the same for the one-resource rejections the stream
+	// renewed as part of a rejection of several resources.
+	shadowed map[string]map[string]time.Time
 }
 
 type typeState struct {
@@ -50,6 +67,9 @@ type typeState struct {
 	lastAckAt             time.Time
 	rejections            []Rejection
 	dropped               int
+	// unsettled holds the rejections carried from an earlier stream, by
+	// resource name, until the stream subscribes to the type.
+	unsettled map[string]standing
 }
 
 type sentResponse struct {
@@ -62,9 +82,17 @@ type sentResponse struct {
 
 func NewRegistry() *Registry {
 	return &Registry{
-		data: make(map[Key]*stream),
-		now:  time.Now,
+		data:    make(map[Key]*stream),
+		now:     time.Now,
+		ledgers: make(map[ledgerKey]*ledger),
 	}
+}
+
+// SetServedVersions sets how the registry learns what the node is served when
+// it carries rejections into a new stream. Without it every standing rejection
+// is carried. Call it before the first stream opens.
+func (r *Registry) SetServedVersions(served ServedVersions) {
+	r.served = served
 }
 
 func (r *Registry) newStream(key Key, ci *Info) *stream {
@@ -92,13 +120,9 @@ func (r *Registry) Update(key Key, ci *Info) {
 	prev, ok := r.data[key]
 	if !ok {
 		prev = r.newStream(key, ci)
-		prev.nodeReported = true
 		r.data[key] = prev
 	}
 	r.mu.Unlock()
-	if !ok {
-		return
-	}
 	prev.mu.Lock()
 	defer prev.mu.Unlock()
 	// Subsequent requests for the same node can omit its original metadata.
@@ -110,6 +134,21 @@ func (r *Registry) Update(key Key, ci *Info) {
 	prev.info.Host = ci.Host
 	prev.info.Locality = ci.Locality
 	prev.info.Version = ci.Version
+
+	switch {
+	case prev.joined:
+		// An Envoy does not change its node on a stream. One that does leaves
+		// the ledger rather than mixing two histories.
+		r.leave(prev.ledger)
+		prev.joined = false
+	case key.Protocol == Delta && !prev.joinTried:
+		prev.ledger = ledgerKey{nodeID: ci.NodeID, host: ci.Host}
+		if carried, ok := r.join(prev.ledger); ok {
+			prev.joined = true
+			r.carry(prev, carried)
+		}
+	}
+	prev.joinTried = true
 }
 
 func (r *Registry) get(key Key) *stream {
@@ -120,8 +159,18 @@ func (r *Registry) get(key Key) *stream {
 
 func (r *Registry) Delete(key Key) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	s := r.data[key]
 	delete(r.data, key)
+	r.mu.Unlock()
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.joined {
+		s.joined = false
+		r.leave(s.ledger)
+	}
 }
 
 // List returns a copy of every stream, ordered by protocol and stream id.
@@ -157,10 +206,15 @@ func (r *Registry) ResponseSent(key Key, resp Response) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if t := s.types[resp.TypeURL]; t != nil {
+	t := s.types[resp.TypeURL]
+	if t != nil {
 		t.awaitingFirstResponse = false
 	} else {
-		s.types[resp.TypeURL] = &typeState{}
+		t = &typeState{}
+		s.types[resp.TypeURL] = t
+	}
+	if s.joined {
+		r.reveal(s, t, resp)
 	}
 	if len(s.pending) >= maxPending {
 		delete(s.pending, s.oldestPending())
@@ -195,6 +249,19 @@ func (r *Registry) RequestReceived(key Key, req Request) Outcome {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.joined {
+		return r.applyRequest(s, key, req, text, raw, unsubscribed)
+	}
+	before := s.singles()
+	out := r.applyRequest(s, key, req, text, raw, unsubscribed)
+	r.sync(s, before, out)
+	return out
+}
+
+// applyRequest is RequestReceived on a locked stream.
+func (r *Registry) applyRequest(
+	s *stream, key Key, req Request, text, raw string, unsubscribed map[string]struct{},
+) Outcome {
 	if req.TypeURL == "" {
 		req.TypeURL = s.defaultTypeURL
 	}
@@ -202,6 +269,11 @@ func (r *Registry) RequestReceived(key Key, req Request) Outcome {
 		s.types[req.TypeURL] = &typeState{awaitingFirstResponse: true}
 	}
 	var out Outcome
+	if t := s.types[req.TypeURL]; t != nil && t.unsettled != nil && req.isSubscription() {
+		accepted, hidden := r.settle(s, t, req.TypeURL, req.InitialVersions)
+		out.clear(req.TypeURL, ReasonAccepted, accepted)
+		out.clear(req.TypeURL, ReasonRemoved, hidden)
+	}
 	if len(unsubscribed) > 0 {
 		// The server sends nothing more about a resource the client unsubscribed
 		// from, so no verdict, past or still to come, may hold it rejected.
@@ -209,6 +281,9 @@ func (r *Registry) RequestReceived(key Key, req Request) Outcome {
 			out.clear(req.TypeURL, ReasonUnsubscribed, t.release(unsubscribed))
 		}
 		s.forget(req.TypeURL, unsubscribed)
+		if s.joined {
+			r.unhide(s, req.TypeURL, unsubscribed)
+		}
 	}
 
 	sent, ok := s.pending[req.Nonce]
@@ -239,11 +314,14 @@ func (r *Registry) RequestReceived(key Key, req Request) Outcome {
 		out.reject(sent.TypeURL, t.reject(sent, nil, text, now))
 	case req.Rejected:
 		rejected, rest := splitRejected(sent.TypeURL, raw, sent.Resources)
+		// Envoy left the bad one unnamed among several: no single resource can
+		// be blamed, even after some are dropped below.
+		out.ambiguous = len(rejected) > 1
 		rejected = slices.DeleteFunc(rejected, func(res ResourceRef) bool {
 			_, dropped := sent.unsubscribed[res.Name]
 			return dropped
 		})
-		out.clear(sent.TypeURL, ReasonAccepted, t.release(refSet(rest)))
+		out.clear(sent.TypeURL, ReasonAccepted, t.accept(sent.TypeURL, rest))
 		out.clear(sent.TypeURL, ReasonRemoved, t.release(nameSet(sent.Removed)))
 		t.release(refSet(rejected))
 		switch {
@@ -266,11 +344,15 @@ func (r *Registry) RequestReceived(key Key, req Request) Outcome {
 		}
 	default:
 		t.ackedVersion, t.lastAckAt = sent.Version, now
-		accepted := t.release(refSet(sent.Resources))
+		accepted := t.accept(sent.TypeURL, sent.Resources)
 		if t.releaseUnnamed() || len(accepted) > 0 {
 			out.Cleared = append(out.Cleared, Cleared{TypeURL: sent.TypeURL, Reason: ReasonAccepted, Resources: accepted})
 		}
-		out.clear(sent.TypeURL, ReasonRemoved, t.release(nameSet(sent.Removed)))
+		removed := nameSet(sent.Removed)
+		out.clear(sent.TypeURL, ReasonRemoved, t.release(removed))
+		if s.joined {
+			r.unhide(s, sent.TypeURL, removed)
+		}
 	}
 	return out
 }
@@ -343,12 +425,18 @@ func (t *typeState) reject(sent sentResponse, resources []ResourceRef, text stri
 		Error:           text,
 		Resources:       resources,
 	}
+	t.add(rejection)
+	return rejection.clone()
+}
+
+// add appends a rejection, evicting the oldest one when the type holds as many
+// as it may.
+func (t *typeState) add(rejection Rejection) {
 	if len(t.rejections) >= maxRejections {
 		t.rejections = t.rejections[1:]
 		t.dropped++
 	}
 	t.rejections = append(t.rejections, rejection)
-	return rejection.clone()
 }
 
 // release drops the named resources from the rejections that hold them, and a
@@ -381,6 +469,31 @@ func (t *typeState) release(resourceNames map[string]struct{}) []string {
 	}
 	t.rejections = kept
 	return released
+}
+
+// accept releases the resources the client acknowledged. Envoy answers a secret
+// it rejected with an ACK when the same version is sent to it again, on the same
+// stream or the next one, whether or not it reported holding a version of it,
+// and still does not use it, so that ACK clears nothing. Envoy loads a secret
+// that differs from the last one it was sent, so an ACK of an earlier rejected
+// version is a verdict.
+func (t *typeState) accept(typeURL string, resources []ResourceRef) []string {
+	names := refSet(resources)
+	if typeURL == secretTypeURL && len(t.rejections) > 0 {
+		rejected := make(map[string]string)
+		for _, rejection := range t.rejections {
+			for _, held := range rejection.Resources {
+				rejected[held.Name] = held.Version
+			}
+		}
+		for _, res := range resources {
+			version, held := rejected[res.Name]
+			if held && version == res.Version {
+				delete(names, res.Name)
+			}
+		}
+	}
+	return t.release(names)
 }
 
 // releaseUnnamed drops rejections of responses that carried no resources:
