@@ -167,7 +167,7 @@ export function StreamDetails({
 							const kind = resourceTypes[type.typeUrl]
 							return (
 								<Box
-									key={type.typeUrl + '/' + rejection.nonce}
+									key={[type.typeUrl, rejection.nonce, rejection.rejectedAt].join('/')}
 									sx={{ borderLeft: 3, borderColor: 'error.main', pl: 1.5 }}
 								>
 									<Typography variant='subtitle2'>

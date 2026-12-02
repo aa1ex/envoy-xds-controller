@@ -188,6 +188,8 @@ func (cb *Callbacks) OnStreamDeltaRequest(id int64, req *discovery.DeltaDiscover
 		Error:        req.GetErrorDetail().GetMessage(),
 		Unsubscribed: req.GetResourceNamesUnsubscribe(),
 		Subscribes:   len(req.GetResourceNamesSubscribe()) > 0 || len(req.GetInitialResourceVersions()) > 0,
+		// Read under the stream lock only, and never kept.
+		InitialVersions: req.GetInitialResourceVersions(),
 	}))
 	return nil
 }

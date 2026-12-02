@@ -105,6 +105,9 @@ type Request struct {
 	Unsubscribed []string
 	// Subscribes distinguishes a mixed Delta request from an unsubscribe-only request.
 	Subscribes bool
+	// InitialVersions is the Delta initial_resource_versions list: the versions
+	// the client holds when it opens a stream.
+	InitialVersions map[string]string
 }
 
 // A subscription can be wildcard, named, or resumed with existing versions.
@@ -138,4 +141,6 @@ type Outcome struct {
 	UnknownNack  bool
 	UnknownError string
 	Cleared      []Cleared
+	// ambiguous is set when Envoy rejected several resources without naming one.
+	ambiguous bool
 }

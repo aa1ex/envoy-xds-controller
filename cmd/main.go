@@ -47,6 +47,7 @@ import (
 
 	_ "net/http/pprof"
 
+	gcpcache "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/server/v3"
 	"github.com/kelseyhightower/envconfig"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -530,6 +531,25 @@ func main() {
 		close(cacheReadyCh)
 
 		connectedClients := xdsClients.NewRegistry()
+		connectedClients.SetServedVersions(func(nodeID, typeURL string, names []string) map[string]string {
+			snapshot, err := snapshotCache.GetSnapshot(nodeID)
+			if err != nil {
+				return nil
+			}
+			resources := snapshot.GetResources(typeURL)
+			versions := make(map[string]string, len(names))
+			for _, name := range names {
+				res, ok := resources[name]
+				if !ok {
+					continue
+				}
+				// The Delta version go-control-plane sends with the resource.
+				if marshaled, err := gcpcache.MarshalResource(res); err == nil {
+					versions[name] = gcpcache.HashResource(marshaled)
+				}
+			}
+			return versions
+		})
 
 		go func() {
 			srv := server.NewServer(ctx, snapshotCache, xds.NewCallbacks(

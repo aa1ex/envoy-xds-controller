@@ -9,6 +9,7 @@ import (
 const (
 	listenerTypeURL = "type.googleapis.com/envoy.config.listener.v3.Listener"
 	clusterTypeURL  = "type.googleapis.com/envoy.config.cluster.v3.Cluster"
+	secretTypeURL   = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret"
 
 	// Envoy cuts its error text at 4096 characters and appends this mark.
 	maxErrorLen   = 4096

@@ -129,7 +129,13 @@ export default function Events() {
 					const filter = new URLSearchParams({ selected })
 					if (stream.nodeId) filter.set('node', stream.nodeId)
 					observations.push({
-						id: JSON.stringify(['rejection', selected, type.typeUrl, rejection.nonce]),
+						id: JSON.stringify([
+							'rejection',
+							selected,
+							type.typeUrl,
+							rejection.nonce,
+							rejection.rejectedAt
+						]),
 						title: 'xDS NACK',
 						source: 'xDS stream',
 						client: stream,
